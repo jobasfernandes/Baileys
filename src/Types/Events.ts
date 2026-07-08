@@ -14,6 +14,7 @@ import type {
 import type { Label } from './Label'
 import type { LabelAssociation } from './LabelAssociation'
 import type { MessageUpsertType, MessageUserReceiptUpdate, WAMessage, WAMessageKey, WAMessageUpdate } from './Message'
+import type { PairPasskeyConfirmation, PairPasskeyError, PairPasskeyRequest } from './Passkey'
 import type { ConnectionState, NewChatMessageCapInfo } from './State'
 
 // TODO: refactor this mess
@@ -22,6 +23,12 @@ export type BaileysEventMap = {
 	'connection.update': Partial<ConnectionState>
 	/** credentials updated -- some metadata, keys or something */
 	'creds.update': Partial<AuthenticationCreds>
+	/** passkey (Shortcake/CRSC) linking gate: server is requesting a WebAuthn assertion */
+	'passkey.request': PairPasskeyRequest
+	/** verification code + handoff hint, emitted after the primary ephemeral identity arrives */
+	'passkey.confirmation': PairPasskeyConfirmation
+	/** passkey handshake failed; `continuation` marks whether it failed in the continuation phase */
+	'passkey.error': PairPasskeyError
 	/** set chats (history sync), everything is reverse chronologically sorted */
 	'messaging-history.set': {
 		chats: Chat[]
