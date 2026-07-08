@@ -5,11 +5,7 @@ import type { AuthenticationCreds, WebAuthnResponse } from '../../Types'
 import type { BaileysEventEmitter } from '../../Types/Events'
 import { Curve } from '../../Utils/crypto'
 import type { ILogger } from '../../Utils/logger'
-import {
-	makePasskeyHandler,
-	PASSKEY_CONTINUATION_NOTIFICATION,
-	PASSKEY_PROLOGUE_NOTIFICATION
-} from '../../Utils/passkey'
+import { makePasskeyHandler, PASSKEY_PROLOGUE_NOTIFICATION } from '../../Utils/passkey'
 import type { BinaryNode } from '../../WABinary'
 
 const TEST_REF = 'test-ref-123'
@@ -109,11 +105,74 @@ describe('makePasskeyHandler: request options', () => {
 	})
 })
 
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-const _unusedInThisTask: unknown = {
-	PASSKEY_CONTINUATION_NOTIFICATION,
-	PASSKEY_PROLOGUE_NOTIFICATION,
-	_r: null as unknown as WebAuthnResponse
-}
+const makePrologueNode = (): BinaryNode => ({
+	tag: 'notification',
+	attrs: { type: PASSKEY_PROLOGUE_NOTIFICATION },
+	content: [{ tag: 'passkey_request_options', attrs: {}, content: Buffer.from(JSON.stringify(TEST_OPTIONS), 'utf-8') }]
+})
+
+const CRED_RAW_ID = Buffer.from('credential-raw-id').toString('base64url')
+const makeResponse = (): WebAuthnResponse => ({
+	id: 'cred-id',
+	rawId: CRED_RAW_ID,
+	type: 'public-key',
+	response: {
+		clientDataJSON: Buffer.from('client-data').toString('base64url'),
+		authenticatorData: Buffer.from('auth-data').toString('base64url'),
+		signature: Buffer.from('signature').toString('base64url'),
+		userHandle: null
+	}
+})
+
+describe('makePasskeyHandler: prologue notification', () => {
+	it('rotates advSecretKey and emits connection.update + passkey.request', async () => {
+		const setup = makeSetup()
+		await setup.handler.handleNotification(makePrologueNode())
+
+		expect(setup.getAdvSecret()).not.toBe(setup.originalAdvSecret)
+		expect(Buffer.from(setup.getAdvSecret(), 'base64')).toHaveLength(32)
+
+		expect(setup.events.find(e => e.event === 'connection.update')?.arg).toMatchObject({ passkeyRequired: true })
+		expect(setup.events.find(e => e.event === 'passkey.request')?.arg.publicKey).toEqual(TEST_OPTIONS)
+	})
+})
+
+describe('makePasskeyHandler: sendResponse', () => {
+	it('sends a passkey_prologue iq: credential_id=bytes(rawId), webauthn_assertion=JSON, fresh handoff proof', async () => {
+		const setup = makeSetup()
+		await setup.handler.handleNotification(makePrologueNode())
+		const response = makeResponse()
+		await setup.handler.sendResponse(response)
+
+		const iq = setup.sentQueries.find(q => (q.content as BinaryNode[])[0]?.tag === 'passkey_prologue')
+		expect(iq).toBeDefined()
+		expect(iq!.attrs).toMatchObject({ to: '@s.whatsapp.net', type: 'set', xmlns: 'md' })
+
+		const prologue = (iq!.content as BinaryNode[])[0]!
+		const children = prologue.content as BinaryNode[]
+		expect(children.map(c => c.tag)).toEqual(
+			expect.arrayContaining(['credential_id', 'webauthn_assertion', 'prologue_payload', 'pairing_handoff_proof'])
+		)
+
+		// footgun 2: fields not swapped, distinct sentinels
+		const credId = children.find(c => c.tag === 'credential_id')!.content as Buffer
+		expect(Buffer.from(credId).equals(Buffer.from(CRED_RAW_ID, 'base64url'))).toBe(true)
+		const assertion = children.find(c => c.tag === 'webauthn_assertion')!.content as Buffer
+		expect(JSON.parse(Buffer.from(assertion).toString('utf-8'))).toEqual(response)
+
+		const payloadNode = children.find(c => c.tag === 'prologue_payload')!
+		const decoded = proto.ProloguePayload.decode(payloadNode.content as Uint8Array)
+		const companionId = proto.CompanionEphemeralIdentity.decode(decoded.companionEphemeralIdentity!)
+		expect(companionId.publicKey).toHaveLength(32)
+	})
+
+	it('throws Boom 400 if a linking session is already active', async () => {
+		const setup = makeSetup()
+		await setup.handler.handleNotification(makePrologueNode())
+		await setup.handler.sendResponse(makeResponse())
+
+		await expect(setup.handler.sendResponse(makeResponse())).rejects.toMatchObject({ output: { statusCode: 400 } })
+	})
+})
 
 // APPEND-BELOW

@@ -1,12 +1,28 @@
 import { Boom } from '@hapi/boom'
+import { randomBytes } from 'crypto'
 import { proto } from '../../WAProto/index.js'
-import type { AuthenticationCreds, WebAuthnPublicKey } from '../Types'
+import type { AuthenticationCreds, WebAuthnPublicKey, WebAuthnResponse } from '../Types'
 import type { BaileysEventEmitter } from '../Types/Events'
-import { type BinaryNode, getBinaryNodeChildBuffer, S_WHATSAPP_NET } from '../WABinary'
+import { type BinaryNode, getBinaryNodeChildBuffer, getBinaryNodeChildString, S_WHATSAPP_NET } from '../WABinary'
+import { hmacSign } from './crypto'
 import type { ILogger } from './logger'
+import {
+	deriveHandoffKey,
+	generateCompanionEphemeralIdentity,
+	HANDOFF_KEY_TTL_MS,
+	type PasskeyCompanionEphemeralIdentity
+} from './passkey-crypto'
 
 export const PASSKEY_PROLOGUE_NOTIFICATION = 'passkey_prologue_request'
 export const PASSKEY_CONTINUATION_NOTIFICATION = 'crsc_continuation'
+
+type LinkingState = {
+	companion: PasskeyCompanionEphemeralIdentity
+	ref: string
+	deviceType: proto.DeviceProps.PlatformType
+	skipHandoffUX: boolean
+	encryptionKey?: Uint8Array
+}
 
 export interface PasskeyHandlerOptions {
 	logger: ILogger
@@ -18,7 +34,11 @@ export interface PasskeyHandlerOptions {
 }
 
 export const makePasskeyHandler = (opts: PasskeyHandlerOptions) => {
-	const { query } = opts
+	const { logger, query, getCreds, updateCreds, emit, deviceType } = opts
+
+	let linkingCache: LinkingState | null = null
+	let handoffKey: { hmac: Uint8Array; ts: number } | null = null
+	let advSecretBackup: string | null = null
 
 	const mdIq = (type: string, content: BinaryNode[]): BinaryNode => ({
 		tag: 'iq',
@@ -36,8 +56,105 @@ export const makePasskeyHandler = (opts: PasskeyHandlerOptions) => {
 		return JSON.parse(Buffer.from(buf).toString('utf-8')) as WebAuthnPublicKey
 	}
 
+	const getRef = async (): Promise<string> => {
+		const resp = await query(mdIq('get', [{ tag: 'ref', attrs: {} }]))
+		const ref = getBinaryNodeChildString(resp, 'ref')
+		if (!ref) {
+			throw new Boom('missing ref in md response', { statusCode: 400 })
+		}
+
+		return ref
+	}
+
+	const handlePrologueNotification = async (node: BinaryNode): Promise<void> => {
+		const creds = getCreds()
+		// snapshot the current secret BEFORE deriving the handoff key or rotating it
+		advSecretBackup = creds.advSecretKey
+		handoffKey = { hmac: deriveHandoffKey(creds.advSecretKey), ts: Date.now() }
+		updateCreds({ advSecretKey: randomBytes(32).toString('base64') })
+
+		emit('connection.update', { passkeyRequired: true })
+
+		let publicKey: WebAuthnPublicKey
+		const buf = getBinaryNodeChildBuffer(node, 'passkey_request_options')
+		try {
+			if (!buf) {
+				throw new Error('no passkey_request_options child')
+			}
+
+			publicKey = JSON.parse(Buffer.from(buf).toString('utf-8')) as WebAuthnPublicKey
+		} catch (err) {
+			logger.warn({ err }, 'failed to parse inline passkey_request_options, fetching fresh')
+			publicKey = await getPasskeyRequestOptions()
+		}
+
+		emit('passkey.request', { publicKey })
+	}
+
+	const sendResponse = async (response: WebAuthnResponse): Promise<void> => {
+		if (linkingCache) {
+			throw new Boom('passkey linking already in progress', { statusCode: 400 })
+		}
+
+		const webauthnAssertion = Buffer.from(JSON.stringify(response), 'utf-8')
+		const credentialId = Buffer.from(response.rawId, 'base64url')
+
+		const ref = await getRef()
+		const companion = generateCompanionEphemeralIdentity({ ref, deviceType })
+
+		let proof: Buffer | undefined
+		if (handoffKey && Date.now() - handoffKey.ts < HANDOFF_KEY_TTL_MS) {
+			proof = hmacSign(companion.prologuePayloadBytes, handoffKey.hmac)
+		}
+
+		const skipHandoffUX = proof !== undefined
+
+		const children: BinaryNode[] = [
+			{ tag: 'credential_id', attrs: {}, content: credentialId },
+			{ tag: 'webauthn_assertion', attrs: {}, content: webauthnAssertion },
+			{ tag: 'prologue_payload', attrs: {}, content: companion.prologuePayloadBytes }
+		]
+		if (proof) {
+			children.push({ tag: 'pairing_handoff_proof', attrs: {}, content: proof })
+		}
+
+		// commit the session BEFORE the query so a racing continuation finds state (footgun 13)
+		linkingCache = { companion, ref, deviceType, skipHandoffUX }
+		handoffKey = null
+
+		try {
+			await query(mdIq('set', [{ tag: 'passkey_prologue', attrs: {}, content: children }]))
+		} catch (err) {
+			linkingCache = null
+			throw err
+		}
+	}
+
+	const clear = (): void => {
+		if (advSecretBackup !== null) {
+			updateCreds({ advSecretKey: advSecretBackup })
+		}
+
+		advSecretBackup = null
+		linkingCache = null
+		handoffKey = null
+	}
+
+	const handleNotification = async (node: BinaryNode): Promise<void> => {
+		switch (node.attrs.type) {
+			case PASSKEY_PROLOGUE_NOTIFICATION:
+				await handlePrologueNotification(node)
+				break
+			default:
+				logger.warn({ type: node.attrs.type }, 'unhandled passkey notification type')
+		}
+	}
+
 	return {
-		getPasskeyRequestOptions
+		getPasskeyRequestOptions,
+		sendResponse,
+		handleNotification,
+		clear
 	}
 }
 
