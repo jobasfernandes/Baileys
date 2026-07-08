@@ -20,7 +20,8 @@ import type {
 	WACallEvent,
 	WAMessage,
 	WAMessageKey,
-	WAPatchName
+	WAPatchName,
+	WebAuthnResponse
 } from '../Types'
 import { ReachoutTimelockEnforcementType, WAMessageStatus, WAMessageStubType } from '../Types'
 import {
@@ -41,12 +42,16 @@ import {
 	getCallStatusFromNode,
 	getHistoryMsg,
 	getNextPreKeys,
+	getPlatformType,
 	getStatusFromReceiptType,
 	handleIdentityChange,
 	hkdf,
+	makePasskeyHandler,
 	MISSING_KEYS_ERROR_TEXT,
 	NACK_REASONS,
 	NO_MESSAGE_FOUND_ERROR_TEXT,
+	PASSKEY_CONTINUATION_NOTIFICATION,
+	PASSKEY_PROLOGUE_NOTIFICATION,
 	SERVER_ERROR_CODES,
 	toNumber,
 	unixTimestampSeconds,
@@ -142,6 +147,17 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	/** this mutex ensures that each retryRequest will wait for the previous one to finish */
 	const retryMutex = makeMutex()
+
+	/** serializes the passkey handshake so prologue and continuation notifications don't overlap */
+	const passkeyMutex = makeMutex()
+	const passkeyHandler = makePasskeyHandler({
+		logger,
+		query,
+		getCreds: () => authState.creds,
+		updateCreds: patch => ev.emit('creds.update', patch),
+		emit: ev.emit.bind(ev),
+		deviceType: getPlatformType(config.browser[1])
+	})
 
 	const msgRetryCache =
 		config.msgRetryCounterCache ||
@@ -1199,6 +1215,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			case 'privacy_token':
 				await handlePrivacyTokenNotification(node)
 				break
+			case PASSKEY_PROLOGUE_NOTIFICATION:
+			case PASSKEY_CONTINUATION_NOTIFICATION:
+				// detached + serialized: the notification is already acked; the handshake (external
+				// assertion + follow-up IQs) must NOT block the notification pipeline
+				void passkeyMutex
+					.mutex(() => passkeyHandler.handleNotification(node))
+					.catch(err => logger.error({ err, id: node.attrs.id }, 'passkey handshake failed'))
+				break
 		}
 
 		if (Object.keys(result).length) {
@@ -2096,6 +2120,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		sendActiveReceipts = false
 	})
 
+	registerSocketEndHandler(() => passkeyHandler.clear())
+
 	async function pruneExpiredTcTokens() {
 		try {
 			await tcTokenIndexLoaded
@@ -2169,6 +2195,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		rejectCall,
 		fetchMessageHistory,
 		requestPlaceholderResend,
-		messageRetryManager
+		messageRetryManager,
+		getPasskeyRequestOptions: () => passkeyHandler.getPasskeyRequestOptions(),
+		sendPasskeyResponse: (response: WebAuthnResponse) => passkeyHandler.sendResponse(response),
+		sendPasskeyConfirmation: () => passkeyHandler.sendConfirmation()
 	}
 }
