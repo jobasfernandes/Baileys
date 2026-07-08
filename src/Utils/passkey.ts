@@ -7,7 +7,11 @@ import { type BinaryNode, getBinaryNodeChildBuffer, getBinaryNodeChildString, S_
 import { hmacSign } from './crypto'
 import type { ILogger } from './logger'
 import {
+	decodePrimaryEphemeralIdentity,
+	deriveEncryptionKey,
 	deriveHandoffKey,
+	deriveVerificationCode,
+	encryptPairingRequest,
 	generateCompanionEphemeralIdentity,
 	HANDOFF_KEY_TTL_MS,
 	type PasskeyCompanionEphemeralIdentity
@@ -130,6 +134,57 @@ export const makePasskeyHandler = (opts: PasskeyHandlerOptions) => {
 		}
 	}
 
+	const handleContinuationNotification = async (node: BinaryNode): Promise<void> => {
+		if (!linkingCache) {
+			throw new Boom('received passkey continuation without an active session', { statusCode: 400 })
+		}
+
+		const primaryBuf = getBinaryNodeChildBuffer(node, 'primary_ephemeral_identity')
+		if (!primaryBuf) {
+			throw new Boom('missing primary_ephemeral_identity in continuation', { statusCode: 400 })
+		}
+
+		const primary = decodePrimaryEphemeralIdentity(primaryBuf)
+
+		await query(mdIq('set', [{ tag: 'companion_nonce', attrs: {}, content: linkingCache.companion.companionNonce }]))
+
+		const encryptionKey = deriveEncryptionKey({
+			companionPrivKey: linkingCache.companion.keyPair.private,
+			primaryPublicKey: primary.publicKey,
+			deviceType: linkingCache.deviceType,
+			ref: linkingCache.ref
+		})
+
+		const rawCode = deriveVerificationCode(linkingCache.companion.companionNonce, primary)
+		const code = `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+
+		linkingCache.encryptionKey = encryptionKey
+
+		// never auto-confirm: the app decides when to call sendConfirmation (footgun 6)
+		emit('passkey.confirmation', { code, skipHandoffUX: linkingCache.skipHandoffUX })
+	}
+
+	const sendConfirmation = async (): Promise<void> => {
+		if (!linkingCache?.encryptionKey) {
+			throw new Boom('no active passkey confirmation to send', { statusCode: 400 })
+		}
+
+		const creds = getCreds()
+		const plaintext = proto.PairingRequest.encode({
+			companionPublicKey: creds.noiseKey.public,
+			companionIdentityKey: creds.signedIdentityKey.public,
+			advSecret: Buffer.from(creds.advSecretKey, 'base64')
+		}).finish()
+
+		const envelope = encryptPairingRequest(linkingCache.encryptionKey, plaintext)
+
+		await query(mdIq('set', [{ tag: 'encrypted_pairing_request', attrs: {}, content: envelope }]))
+
+		// commit: the rotated adv secret is now the definitive one
+		linkingCache = null
+		advSecretBackup = null
+	}
+
 	const clear = (): void => {
 		if (advSecretBackup !== null) {
 			updateCreds({ advSecretKey: advSecretBackup })
@@ -145,6 +200,9 @@ export const makePasskeyHandler = (opts: PasskeyHandlerOptions) => {
 			case PASSKEY_PROLOGUE_NOTIFICATION:
 				await handlePrologueNotification(node)
 				break
+			case PASSKEY_CONTINUATION_NOTIFICATION:
+				await handleContinuationNotification(node)
+				break
 			default:
 				logger.warn({ type: node.attrs.type }, 'unhandled passkey notification type')
 		}
@@ -153,6 +211,7 @@ export const makePasskeyHandler = (opts: PasskeyHandlerOptions) => {
 	return {
 		getPasskeyRequestOptions,
 		sendResponse,
+		sendConfirmation,
 		handleNotification,
 		clear
 	}

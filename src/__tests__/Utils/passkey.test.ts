@@ -3,9 +3,14 @@ import { randomBytes } from 'crypto'
 import { proto } from '../../../WAProto/index.js'
 import type { AuthenticationCreds, WebAuthnResponse } from '../../Types'
 import type { BaileysEventEmitter } from '../../Types/Events'
-import { Curve } from '../../Utils/crypto'
+import { aesDecryptGCM, Curve } from '../../Utils/crypto'
 import type { ILogger } from '../../Utils/logger'
-import { makePasskeyHandler, PASSKEY_PROLOGUE_NOTIFICATION } from '../../Utils/passkey'
+import {
+	makePasskeyHandler,
+	PASSKEY_CONTINUATION_NOTIFICATION,
+	PASSKEY_PROLOGUE_NOTIFICATION
+} from '../../Utils/passkey'
+import { deriveEncryptionKey, deriveVerificationCode } from '../../Utils/passkey-crypto'
 import type { BinaryNode } from '../../WABinary'
 
 const TEST_REF = 'test-ref-123'
@@ -172,6 +177,95 @@ describe('makePasskeyHandler: sendResponse', () => {
 		await setup.handler.sendResponse(makeResponse())
 
 		await expect(setup.handler.sendResponse(makeResponse())).rejects.toMatchObject({ output: { statusCode: 400 } })
+	})
+})
+
+const runToContinuation = async () => {
+	const setup = makeSetup()
+	await setup.handler.handleNotification(makePrologueNode())
+	await setup.handler.sendResponse(makeResponse())
+
+	// recover the companion public key the handler committed inside the prologue payload
+	const prologueIq = setup.sentQueries.find(q => (q.content as BinaryNode[])[0]?.tag === 'passkey_prologue')!
+	const prologueChildren = (prologueIq.content as BinaryNode[])[0]!.content as BinaryNode[]
+	const payloadNode = prologueChildren.find(c => c.tag === 'prologue_payload')!
+	const decodedPayload = proto.ProloguePayload.decode(payloadNode.content as Uint8Array)
+	const companionPub = Buffer.from(
+		proto.CompanionEphemeralIdentity.decode(decodedPayload.companionEphemeralIdentity!).publicKey!
+	)
+
+	// act as the primary device
+	const primaryKeyPair = Curve.generateKeyPair()
+	const primaryNonce = randomBytes(32)
+	const primaryIdentityBytes = proto.PrimaryEphemeralIdentity.encode({
+		publicKey: primaryKeyPair.public,
+		nonce: primaryNonce
+	}).finish()
+
+	const continuationNode: BinaryNode = {
+		tag: 'notification',
+		attrs: { type: PASSKEY_CONTINUATION_NOTIFICATION },
+		content: [{ tag: 'primary_ephemeral_identity', attrs: {}, content: Buffer.from(primaryIdentityBytes) }]
+	}
+
+	await setup.handler.handleNotification(continuationNode)
+
+	return { setup, companionPub, primaryKeyPair, primaryNonce }
+}
+
+describe('makePasskeyHandler: continuation', () => {
+	it('sends companion_nonce and emits a hyphenated code matching primary-side derivation', async () => {
+		const { setup, primaryKeyPair, primaryNonce } = await runToContinuation()
+
+		const nonceIq = setup.sentQueries.find(q => (q.content as BinaryNode[])[0]?.tag === 'companion_nonce')!
+		expect(nonceIq.attrs).toMatchObject({ to: '@s.whatsapp.net', type: 'set', xmlns: 'md' })
+		const companionNonce = (nonceIq.content as BinaryNode[])[0]!.content as Buffer
+
+		const raw = deriveVerificationCode(companionNonce, {
+			publicKey: Buffer.from(primaryKeyPair.public),
+			nonce: primaryNonce
+		})
+		expect(raw).not.toContain('-')
+		const expectedCode = `${raw.slice(0, 4)}-${raw.slice(4)}`
+
+		const confEvt = setup.events.find(e => e.event === 'passkey.confirmation')!
+		expect(confEvt.arg.code).toBe(expectedCode)
+		expect(confEvt.arg.skipHandoffUX).toBe(true)
+	})
+
+	it('does NOT auto-send the encrypted_pairing_request (caller drives confirmation)', async () => {
+		const { setup } = await runToContinuation()
+		expect(
+			setup.sentQueries.find(q => (q.content as BinaryNode[])[0]?.tag === 'encrypted_pairing_request')
+		).toBeUndefined()
+	})
+})
+
+describe('makePasskeyHandler: sendConfirmation', () => {
+	it('encrypts the pairing request so the primary can recover companion keys and the rotated adv secret', async () => {
+		const { setup, companionPub, primaryKeyPair } = await runToContinuation()
+
+		await setup.handler.sendConfirmation()
+
+		const envIq = setup.sentQueries.find(q => (q.content as BinaryNode[])[0]?.tag === 'encrypted_pairing_request')!
+		const envelopeBytes = (envIq.content as BinaryNode[])[0]!.content as Uint8Array
+		const envelope = proto.EncryptedPairingRequest.decode(envelopeBytes)
+
+		// primary derives the same key via symmetric ECDH (deviceType + ref must match)
+		const encryptionKey = deriveEncryptionKey({
+			companionPrivKey: primaryKeyPair.private,
+			primaryPublicKey: companionPub,
+			deviceType: setup.deviceType,
+			ref: TEST_REF
+		})
+		const plaintext = aesDecryptGCM(envelope.encryptedPayload!, encryptionKey, envelope.iv!, Buffer.alloc(0))
+		const pairing = proto.PairingRequest.decode(plaintext)
+
+		expect(Buffer.from(pairing.companionPublicKey!)).toEqual(Buffer.from(setup.noiseKey.public))
+		expect(Buffer.from(pairing.companionIdentityKey!)).toEqual(Buffer.from(setup.signedIdentityKey.public))
+		// footgun 1: the advSecret sent is the ROTATED value (current creds), not the original
+		expect(Buffer.from(pairing.advSecret!).toString('base64')).toBe(setup.getAdvSecret())
+		expect(pairing.advSecret).toHaveLength(32)
 	})
 })
 
