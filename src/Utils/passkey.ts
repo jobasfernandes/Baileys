@@ -196,15 +196,21 @@ export const makePasskeyHandler = (opts: PasskeyHandlerOptions) => {
 	}
 
 	const handleNotification = async (node: BinaryNode): Promise<void> => {
-		switch (node.attrs.type) {
-			case PASSKEY_PROLOGUE_NOTIFICATION:
-				await handlePrologueNotification(node)
-				break
-			case PASSKEY_CONTINUATION_NOTIFICATION:
-				await handleContinuationNotification(node)
-				break
-			default:
-				logger.warn({ type: node.attrs.type }, 'unhandled passkey notification type')
+		try {
+			switch (node.attrs.type) {
+				case PASSKEY_PROLOGUE_NOTIFICATION:
+					await handlePrologueNotification(node)
+					break
+				case PASSKEY_CONTINUATION_NOTIFICATION:
+					await handleContinuationNotification(node)
+					break
+				default:
+					logger.warn({ type: node.attrs.type }, 'unhandled passkey notification type')
+			}
+		} catch (error) {
+			const continuation = node.attrs.type === PASSKEY_CONTINUATION_NOTIFICATION
+			emit('passkey.error', { error: error as Error, continuation })
+			clear()
 		}
 	}
 

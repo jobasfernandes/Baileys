@@ -269,4 +269,43 @@ describe('makePasskeyHandler: sendConfirmation', () => {
 	})
 })
 
+describe('makePasskeyHandler: errors and abort', () => {
+	it('throws Boom 400 from sendConfirmation with no active session', async () => {
+		const { handler } = makeSetup()
+		await expect(handler.sendConfirmation()).rejects.toMatchObject({ output: { statusCode: 400 } })
+	})
+
+	it('throws Boom 400 from sendConfirmation before a continuation derives a key', async () => {
+		const { handler } = makeSetup()
+		await handler.handleNotification(makePrologueNode())
+		await handler.sendResponse(makeResponse())
+		await expect(handler.sendConfirmation()).rejects.toMatchObject({ output: { statusCode: 400 } })
+	})
+
+	it('restores the original advSecretKey when clear aborts a rotated session', async () => {
+		const setup = makeSetup()
+		await setup.handler.handleNotification(makePrologueNode())
+		expect(setup.getAdvSecret()).not.toBe(setup.originalAdvSecret)
+
+		setup.handler.clear()
+		expect(setup.getAdvSecret()).toBe(setup.originalAdvSecret)
+	})
+
+	it('emits passkey.error with continuation=true and clears when continuation arrives with no session', async () => {
+		const setup = makeSetup()
+		const continuationNode: BinaryNode = {
+			tag: 'notification',
+			attrs: { type: PASSKEY_CONTINUATION_NOTIFICATION },
+			content: [{ tag: 'primary_ephemeral_identity', attrs: {}, content: Buffer.from([1, 2, 3]) }]
+		}
+
+		await expect(setup.handler.handleNotification(continuationNode)).resolves.toBeUndefined()
+
+		const errEvt = setup.events.find(e => e.event === 'passkey.error')
+		expect(errEvt).toBeDefined()
+		expect(errEvt!.arg.continuation).toBe(true)
+		expect(errEvt!.arg.error).toBeInstanceOf(Boom)
+	})
+})
+
 // APPEND-BELOW
