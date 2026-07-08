@@ -42,6 +42,12 @@ export type ConnectionState = {
 	isOnline?: boolean
 
 	/**
+	 * present when the account is passkey-locked (Shortcake/CRSC); the full challenge
+	 * arrives in the `passkey.request` event
+	 */
+	passkeyRequired?: true
+
+	/**
 	 * When you are in this state, WhatsApp prevents outgoing messages and calls.
 	 */
 	reachoutTimeLock?: ReachoutTimelockState
